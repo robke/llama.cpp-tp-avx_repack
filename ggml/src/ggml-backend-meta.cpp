@@ -374,16 +374,6 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_t
     return max_alloc_size;
 }
 
-static bool ggml_backend_meta_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
-    const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
-    for (size_t i = 0; i < n_simple_bufts; i++) {
-        if (!ggml_backend_buft_is_host(ggml_backend_meta_buft_simple_buft(buft, i))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static const struct ggml_backend_buffer_type_i ggml_backend_meta_buffer_type_iface = {
     /* .get_name            = */ ggml_backend_meta_buffer_type_get_name,
     /* .alloc_buffer        = */ ggml_backend_meta_buffer_type_alloc_buffer,
@@ -392,7 +382,7 @@ static const struct ggml_backend_buffer_type_i ggml_backend_meta_buffer_type_ifa
     /* .get_max_size        = */ ggml_backend_meta_buffer_type_get_max_size,
     /* .get_alloc_size      = */ ggml_backend_meta_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ NULL,
-    /* .is_host             = */ ggml_backend_meta_buffer_type_is_host,
+    /* .is_host             = */ NULL, // tensor->data is an offset from the meta buffer placeholder base
 };
 
 bool ggml_backend_buft_is_meta(ggml_backend_buffer_type_t buft) {
