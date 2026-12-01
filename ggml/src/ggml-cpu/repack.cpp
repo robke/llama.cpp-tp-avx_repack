@@ -5258,3 +5258,137 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
 
     return &ggml_backend_cpu_buffer_type_repack;
 }
+
+// An alias has exactly the footprint of eight canonical rows per tile. The
+// containing NUMA allocation owns the pages. The meta buffer owns the alias.
+namespace {
+void unpack_q4_tile(const block_q4_Kx8 * packed, block_q4_K * rows, size_t blocks) {
+    for (size_t b = 0; b < blocks; ++b) {
+        const auto & x = packed[b];
+        for (int r = 0; r < 8; ++r) {
+            auto & y = rows[r * blocks + b];
+            y.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d = x.d[r];
+            y.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin = x.dmin[r];
+            for (int i = 0; i < QK_K / 2; i += 8) {
+                memcpy(y.qs + i, x.qs + i * 8 + r * 8, 8);
+            }
+            // Packed metadata groups one sub-block from each of eight rows.
+            uint8_t scales[8], mins[8];
+            for (int s = 0; s < 8; ++s) {
+                const uint8_t * v = x.scales + 12 * s;
+                int j = r % 4;
+                scales[s] = r < 4 ? (v[j] & 63) : ((v[8 + j] & 15) | ((v[j] >> 6) << 4));
+                mins[s] = r < 4 ? (v[4 + j] & 63) : ((v[8 + j] >> 4) | ((v[4 + j] >> 6) << 4));
+            }
+            for (int s = 0; s < 4; ++s) {
+                y.scales[s] = scales[s] | ((scales[s + 4] & 48) << 2);
+                y.scales[s + 4] = mins[s] | ((mins[s + 4] & 48) << 2);
+                y.scales[s + 8] = (scales[s + 4] & 15) | ((mins[s + 4] & 15) << 4);
+            }
+        }
+    }
+}
+
+void pack_q4_tile(block_q4_Kx8 * packed, const char * rows, size_t stride, size_t blocks) {
+    for (size_t b = 0; b < blocks; ++b) {
+        block_q4_K lanes[8];
+        for (int r = 0; r < 8; ++r) {
+            memcpy(&lanes[r], rows + r * stride + b * sizeof(block_q4_K), sizeof(block_q4_K));
+        }
+        packed[b] = make_block_q4_Kx8(lanes, 8);
+    }
+}
+
+void read_q4_alias(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
+    size_t blocks = t->ne[0] / QK_K;
+    size_t tile = blocks * sizeof(block_q4_Kx8);
+    std::vector<block_q4_K> raw(8 * blocks);
+    char * out = static_cast<char *>(data);
+    while (size) {
+        const size_t pos = offset % tile;
+        const size_t n = std::min(size, tile - pos);
+        auto * src = static_cast<const block_q4_Kx8 *>(t->data) + offset / tile * blocks;
+        unpack_q4_tile(src, raw.data(), blocks);
+        memcpy(out, reinterpret_cast<char *>(raw.data()) + pos, n);
+        out += n;
+        offset += n;
+        size -= n;
+    }
+}
+
+void write_q4_alias(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    const size_t blocks = t->ne[0] / QK_K;
+    const size_t tile = blocks * sizeof(block_q4_Kx8);
+    const char * src = static_cast<const char *>(data);
+    std::vector<block_q4_K> raw;
+    while (size) {
+        const size_t pos = offset % tile;
+        const size_t n = std::min(size, tile - pos);
+        auto * dst = static_cast<block_q4_Kx8 *>(t->data) + offset / tile * blocks;
+        if (n == tile) {
+            pack_q4_tile(dst, src, tile / 8, blocks);
+        } else {
+            raw.resize(8 * blocks);
+            unpack_q4_tile(dst, raw.data(), blocks);
+            memcpy(reinterpret_cast<char *>(raw.data()) + pos, src, n);
+            pack_q4_tile(dst, reinterpret_cast<char *>(raw.data()), tile / 8, blocks);
+        }
+        src += n;
+        offset += n;
+        size -= n;
+    }
+}
+
+void write_q4_alias_2d(ggml_backend_buffer_t buf, ggml_tensor * t, const void * data, size_t offset,
+        size_t size, size_t count, size_t dst_stride, size_t src_stride) {
+    const size_t row = t->nb[1];
+    if (size == row && dst_stride == row && offset % (8 * row) == 0 && count % 8 == 0) {
+        auto * out = reinterpret_cast<block_q4_Kx8 *>(static_cast<char *>(t->data) + offset);
+        for (size_t i = 0; i < count; i += 8) {
+            size_t blocks = t->ne[0] / QK_K;
+            pack_q4_tile(out, static_cast<const char *>(data) + i * src_stride, src_stride, blocks);
+            out += blocks;
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            write_q4_alias(buf, t, static_cast<const char *>(data) + i * src_stride, offset + i * dst_stride, size);
+        }
+    }
+}
+
+void fill_q4_alias(ggml_backend_buffer_t buf, ggml_tensor * t, uint8_t value, size_t offset, size_t size) {
+    std::vector<char> tmp(std::min(size, size_t(8 * t->nb[1])), value);
+    while (size) {
+        size_t n = std::min(tmp.size(), size);
+        write_q4_alias(buf, t, tmp.data(), offset, n);
+        offset += n;
+        size -= n;
+    }
+}
+} // namespace
+
+ggml_backend_buffer_t ggml_backend_cpu_repack_q4_K_alias(ggml_tensor * t) {
+    if (!(t->flags & GGML_TENSOR_FLAG_MATMUL_WEIGHT) || t->op != GGML_OP_NONE || t->view_src || !t->data ||
+            t->type != GGML_TYPE_Q4_K || ggml_n_dims(t) != 2 || !ggml_is_contiguous(t) ||
+            ggml_is_empty(t) || t->ne[1] % 8 != 0 || !ggml_cpu_has_avx2() || !ggml_repack_get_optimal_repack_type(t)) {
+        return nullptr;
+    }
+    const size_t bytes = ggml_nbytes(t);
+    auto * alias = ggml_backend_cpu_buffer_from_ptr(t->data, bytes);
+    alias->buft = ggml_backend_cpu_repack_buffer_type();
+    alias->iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
+    alias->iface.set_tensor = write_q4_alias;
+    alias->iface.get_tensor = read_q4_alias;
+    alias->iface.set_tensor_2d = write_q4_alias_2d;
+    alias->iface.memset_tensor = fill_q4_alias;
+    alias->iface.cpy_tensor = nullptr;
+    alias->usage = GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    alias->iface.clear = [](ggml_backend_buffer_t buffer, uint8_t value) {
+        block_q4_K rows[8];
+        memset(rows, value, sizeof(rows));
+        const auto block = make_block_q4_Kx8(rows, 8);
+        auto * dst = static_cast<block_q4_Kx8 *>(ggml_backend_buffer_get_base(buffer));
+        std::fill_n(dst, buffer->size / sizeof(block), block);
+    };
+    return alias;
+}

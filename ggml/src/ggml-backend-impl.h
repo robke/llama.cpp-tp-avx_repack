@@ -108,6 +108,9 @@ extern "C" {
 
     GGML_API bool ggml_backend_is_meta       (ggml_backend_t backend);
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
+    // Optional device procedure "ggml_backend_create_matmul_weight_alias". The caller owns the returned buffer.
+    typedef ggml_backend_buffer_t (*ggml_backend_create_matmul_weight_alias_t)(struct ggml_tensor * tensor);
+
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);

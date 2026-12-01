@@ -475,6 +475,7 @@ struct ggml_backend_meta_buffer_context {
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
     std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
 
+    std::vector<ggml_backend_buffer_ptr> weight_aliases;
     int debug;
 
     ggml_backend_meta_buffer_context(
@@ -1777,6 +1778,12 @@ static void ggml_backend_meta_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     for (size_t i = 0; i < n_buffers; i++) {
         ggml_backend_buffer_clear(ggml_backend_meta_buffer_simple_buffer(buffer, i), value);
     }
+    if (value) {
+        auto * ctx = static_cast<ggml_backend_meta_buffer_context *>(buffer->context);
+        for (const auto & alias : ctx->weight_aliases) {
+            ggml_backend_buffer_clear(alias.get(), value);
+        }
+    }
 }
 
 static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
@@ -1866,8 +1873,12 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
     ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
+    std::set<const ggml_tensor *> viewed_weights;
     for (int i = 0; i < n_tensors; i++) {
         ggml_tensor * t = tensors[i];
+        if (t->view_src && (t->view_src->flags & GGML_TENSOR_FLAG_MATMUL_WEIGHT)) {
+            viewed_weights.insert(t->view_src);
+        }
         t->buffer = meta_buf;
         ggml_backend_meta_buffer_init_tensor_impl(meta_buf_ctx->stc_static, t);
         t->data = (void *) 0x2000000000000000; // FIXME
@@ -1894,6 +1905,27 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
             }
         }
         GGML_ASSERT(meta_buf_ctx->bufs[i]);
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(simple_buft);
+        auto create_alias = dev ? (ggml_backend_create_matmul_weight_alias_t) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_backend_create_matmul_weight_alias") : nullptr;
+        if (any_nonzero_slice && create_alias) {
+            for (int j = 0; j < n_tensors; ++j) {
+                if (!(tensors[j]->flags & GGML_TENSOR_FLAG_MATMUL_WEIGHT) || viewed_weights.count(tensors[j])) {
+                    continue;
+                }
+                const auto split = ggml_backend_meta_get_split_state(tensors[j], true);
+                if ((split.axis != GGML_BACKEND_SPLIT_AXIS_0 && split.axis != GGML_BACKEND_SPLIT_AXIS_1) ||
+                        split.n_segments != 1 || split.nr[0] != 1) {
+                    continue;
+                }
+                ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(tensors[j], i);
+                if (auto * alias = create_alias(shard)) {
+                    meta_buf_ctx->weight_aliases.emplace_back(alias);
+                    shard->buffer = alias;
+                    GGML_ASSERT(ggml_backend_buffer_init_tensor(alias, shard) == GGML_STATUS_SUCCESS);
+                }
+            }
+        }
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }
     return meta_buf;
