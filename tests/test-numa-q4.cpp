@@ -51,15 +51,15 @@ static matrix load_matrix(const char * file, const char * name, int axis, int ra
     return m;
 }
 
-static matrix synthetic() {
-    matrix m{3 * QK_K, 40, {}};
+static matrix synthetic(int rows) {
+    matrix m{3 * QK_K, rows, {}};
     m.blocks.resize(m.rows * (m.cols / QK_K));
     std::mt19937 rng(12440);
     for (auto & b : m.blocks) {
         for (auto & q : b.qs)     { q = uint8_t(rng()); }
         for (auto & s : b.scales) { s = uint8_t(rng()); }
-        b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d    = ggml_fp32_to_fp16(0.03125f);
-        b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin = ggml_fp32_to_fp16(0.046875f);
+        b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d    = ggml_fp32_to_fp16(float(rng() % 1024) / 16384.0f);
+        b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin = ggml_fp32_to_fp16(float(rng() % 1024) / 8192.0f);
     }
     return m;
 }
@@ -312,7 +312,10 @@ int main(int argc, char ** argv) {
     try {
         if (argc == 2 && !strcmp(argv[1], "--meta")) { return meta_transfers(); }
         fallback_controls();
-        if (argc == 1) { test(synthetic(), nullptr); }
+        if (argc == 1) {
+            test(synthetic(8), nullptr);
+            test(synthetic(40), nullptr);
+        }
         else if (argc == 5 || argc == 6) { test(load_matrix(argv[1], argv[2], std::stoi(argv[3]), std::stoi(argv[4])), argc == 6 ? argv[5] : nullptr); }
         else { throw std::runtime_error("usage: test-numa-q4 [model.gguf tensor split_axis rank [activation.f32]]"); }
     } catch (const std::exception & e) {
