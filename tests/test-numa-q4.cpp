@@ -99,7 +99,8 @@ static double reference(const block_q4_K * w, const block_q8_K * x, int nb, doub
 }
 
 // Compare normal F32 graph dispatch, including activation quantization and mixed GEMM/GEMV tails.
-static void graph_controls(const matrix & m, ggml_tensor * local, ggml_tensor * upstream, const float * data) {
+static void graph_controls(const matrix & m, ggml_tensor * local, ggml_tensor * upstream, const float * data,
+                           const std::vector<block_q8_K> & quantized) {
     for (int batch : {1, 4, 17, 20}) {
         const size_t arena = (1u << 20) + sizeof(float) * batch * (size_t(m.cols) * 3 + size_t(m.rows) * 4);
         ggml_context_ptr ctx(ggml_init({arena, nullptr, true}));
@@ -112,7 +113,10 @@ static void graph_controls(const matrix & m, ggml_tensor * local, ggml_tensor * 
         auto * a = ggml_mul_mat(ctx.get(), plain, x);
         auto * b = ggml_mul_mat(ctx.get(), upstream, x);
         auto * c = ggml_mul_mat(ctx.get(), local, x);
-        for (auto * node : {a, b, c}) { ggml_build_forward_expand(g, node); }
+        auto * fixed_x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_K, m.cols, batch);
+        memcpy(fixed_x->data, quantized.data(), ggml_nbytes(fixed_x));
+        auto * fixed_plain = ggml_mul_mat(ctx.get(), plain, fixed_x);
+        for (auto * node : {a, b, c, fixed_plain}) { ggml_build_forward_expand(g, node); }
         check(ggml_graph_compute_with_ctx(ctx.get(), g, 2) == GGML_STATUS_SUCCESS, "graph execution failed");
         check(!memcmp(c->data, b->data, ggml_nbytes(c)), "NUMA result differs from ordinary CPU_REPACK graph");
         double diff = 0, norm = 0;
@@ -123,8 +127,19 @@ static void graph_controls(const matrix & m, ggml_tensor * local, ggml_tensor * 
             diff += (actual - expected) * (actual - expected);
             norm += expected * expected;
         }
-        printf("graph batch=%d upstream_packed_byte_equal=yes plain_to_packed_rel_L2=%.8g\n",
-               batch, std::sqrt(diff / std::max(norm, 1e-30)));
+        error_stats fixed;
+        const int blocks = m.cols / QK_K;
+        const int samples = std::min(128, m.rows);
+        for (int i = 0; i < batch; ++i) {
+            for (int sample = 0; sample < samples; ++sample) {
+                const auto row = int64_t(sample) * (m.rows - 1) / (samples - 1);
+                double magnitude;
+                double ref = reference(m.blocks.data() + row * blocks, quantized.data() + i * blocks, blocks, magnitude);
+                fixed.add(static_cast<float *>(fixed_plain->data)[i * m.rows + row], ref, magnitude);
+            }
+        }
+        printf("graph batch=%d upstream_packed_byte_equal=yes plain_to_packed_rel_L2=%.8g fixed_plain_fp64_rel_L2=%.8g\n",
+               batch, std::sqrt(diff / std::max(norm, 1e-30)), fixed.rel_l2());
     }
 }
 
@@ -166,7 +181,7 @@ static void test(const matrix & m, const char * activations) {
     check(!memcmp(decoded.data(), m.blocks.data(), bytes), "weight or metadata round trip failed");
 
     const size_t row = t->nb[1];
-    const size_t offset = 8 * row - 3;
+    const size_t offset = m.rows > 8 ? 8 * row - 3 : row - 3;
     ggml_backend_tensor_memset(t, 0x9b, offset, 11);
     memset(decoded.data() + offset, 0x9b, 11);
     std::vector<uint8_t> readback(bytes);
@@ -231,7 +246,7 @@ static void test(const matrix & m, const char * activations) {
     }
     printf("upstream one-row vs four-row activation quantization: changed codes=%zu/%zu scales=%zu/%zu effective_values=%zu/%zu\n",
            changed_codes, input.size(), changed_scales, x.size(), changed_values, input.size());
-    graph_controls(m, t, ordinary, input.data());
+    graph_controls(m, t, ordinary, input.data(), x);
     std::vector<float> gemm(size_t(batch) * m.rows), gemv(gemm.size());
     ggml_gemm_q4_K_8x8_q8_K(m.cols, gemm.data(), m.rows, t->data, x4.data(), batch, m.rows);
     for (int i = 0; i < batch; ++i) {
