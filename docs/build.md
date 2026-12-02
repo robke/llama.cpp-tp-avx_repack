@@ -39,6 +39,8 @@ cmake -B build
 cmake --build build --config Release
 ```
 
+For the in-house two-socket CPU tensor-parallel build, see [socket-local Q4_K repacking](backend/NUMA-Q4-K.md).
+
 **Notes**:
 
 - For faster compilation, add the `-j` argument to run multiple jobs in parallel, or use a generator that does this automatically such as Ninja. For example, `cmake --build build --config Release -j 8` will run 8 jobs in parallel.
