@@ -19,6 +19,8 @@
 
 ## Quick start
 
+For this in-house fork, see [Launch Qwen3-235B-A22B with NUMA tensor parallelism and Q4_K repacking](docs/backend/NUMA-Q4-K.md#launch-qwen3-235b-a22b-on-lamas).
+
 A few options to get `llama.cpp` installed on your machine:
 
 ```bash

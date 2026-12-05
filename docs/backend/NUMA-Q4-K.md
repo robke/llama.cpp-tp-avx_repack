@@ -2,23 +2,44 @@
 
 This in-house branch extends the CPU NUMA tensor-parallel backend from `MonakaResearch/llama.cpp:naman/numa-tp-dev` at commit `0119ceeb8988bfae87a43ea8506cb75f1946d343`. It reuses GGML's CPU_REPACK 8-row Q4_K kernel on weights already partitioned between sockets. Each rank keeps its original NUMA allocation. Loading changes the order of quantized bytes in eligible shards and allocates small buffer descriptors. The GGUF and its tensor types stay in canonical form. [Upstream NUMA PR](https://github.com/ggml-org/llama.cpp/pull/32461)
 
-## Build and run
+## Launch Qwen3-235B-A22B on lamas
 
-The tested configuration is Linux x86-64 on two Xeon Gold 6132 sockets, native AVX2/AVX-512, with GGML CPU repacking and OpenMP enabled.
+Run the following as `llama` in a local shell. The three installed GGUF shards belong in the same directory. Pass the first shard to the CLI and it discovers the other two. The model uses both NUMA nodes and previously used about 105 GiB resident for short-context evaluation.
+
+```sh
+cd ~/llama.cpp-tp-repack
+export GGML_CPU_NUMA_DEVICES=1
+export GGML_CPU_NUMA_REPACK=1
+MODEL="$HOME/models/Qwen3-235B-A22B-Q3_K_M/Qwen3-235B-A22B-Q3_K_M-00001-of-00003.gguf"
+
+numactl --physcpubind=0-55 ./build/bin/llama-cli \
+    -m "$MODEL" -sm tensor -dev NUMA0,NUMA1 --repack \
+    -t 56 -tb 28 -c 4096 -np 1 -fa on --fit off --load-mode mmap --offline
+```
+
+Enter your prompt when loading finishes. Type `/exit` to quit. This CLI starts its own loopback-only server by default. The two exports are the required environment settings in a fresh shell. The first exposes the CPU NUMA devices and the second enables socket-local Q4_K repacking. `--physcpubind` allows workers on both sockets and leaves per-rank memory placement to the backend. The example uses 56 decode threads, 28 prompt threads, one sequence and a 4,096-token context. To check device discovery before loading any weights, run `./build/bin/llama-cli --list-devices` after the exports. Look for both `NUMA0` and `NUMA1`. The generic CPU-only CLI parser can print a GPU-offload warning for `-sm tensor`. For a placement check, add `-lv 5` and look for the loader selecting both NUMA devices and allocating the model buffer on `Meta()`.
+
+## Build and reproduce the benchmark
+
+The tested configuration is Linux x86-64 on two Xeon Gold 6132 sockets, native AVX2/AVX-512, with GGML CPU repacking and OpenMP enabled. Run these commands from the repository root.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON \
     -DGGML_CPU_REPACK=ON -DGGML_OPENMP=ON -DGGML_CUDA=OFF \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_TESTS=ON
-cmake --build build --target llama-bench llama-perplexity test-numa-q4 test-quantize-fns -j
+cmake --build build --parallel 28 \
+    --target llama-cli llama-bench llama-perplexity test-numa-q4 test-quantize-fns
 ctest --test-dir build -R '^test-(numa-q4(-meta)?|quantize-fns)$' --output-on-failure
-
-export GGML_CPU_NUMA_DEVICES=1 GGML_CPU_NUMA_REPACK=1
-numactl --physcpubind=0-27 build/bin/llama-bench -m "$MODEL" \
-    --load-mode none -sm tensor -dev NUMA0/NUMA1 -t 28 -p 512 -n 128 -b 512 -ub 512 -r 3
 ```
 
-Set `MODEL` to a local GGUF (the first file for sharded models). The example mask selects one hardware thread per physical core on the test host. Check the topology before using it elsewhere. The bench tool uses a slash for simultaneous devices. The CLI and perplexity tool use `-dev NUMA0,NUMA1`. The control run uses `GGML_CPU_NUMA_REPACK=0` with the same model, devices and affinity. The default is off. Disabling extra weight buffers with `llama_model_params.use_extra_bufts = false`, `llama-bench --repack 0` or `llama-perplexity --no-repack` also disables this path. Ordinary CPU_REPACK has its own existing selection rules.
+To reproduce the 56-thread 235B throughput measurement, use the same exports and `MODEL` value as above. The benchmark uses explicit transfers and times prefill and decode separately. Chat uses mmap for loading.
+
+```sh
+numactl --physcpubind=0-55 ./build/bin/llama-bench -m "$MODEL" \
+    --load-mode none -sm tensor -dev NUMA0/NUMA1 -t 56 -p 512 -n 128 -b 512 -ub 512 -r 3
+```
+
+For the 28-thread physical-core benchmark on this host, change the mask to `0-27` and the thread count to `-t 28`. Check CPU numbering with `lscpu -e=CPU,CORE,SOCKET,NODE` before using these masks elsewhere. The bench tool uses a slash for simultaneous devices. The CLI and perplexity tool use a comma. To measure plain TP, set `GGML_CPU_NUMA_REPACK=0` and repeat the same command. The repacking feature defaults to off. Disabling extra weight buffers with `llama_model_params.use_extra_bufts = false`, `llama-bench --repack 0` or `llama-cli --no-repack` also disables this path. Ordinary CPU_REPACK has its own existing selection rules.
 
 ## Integration and fallback
 
